@@ -1,135 +1,247 @@
 import csv
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
+from math import log
 from pathlib import Path
+from statistics import median
 
 FOLDER = Path(__file__).resolve().parent
 CUTOFF = datetime.fromisoformat("2026-07-01T00:00:00+03:00")
+CHECK = "Проверка заявки"
+MANAGER = "Согласование руководителем"
+BUDGET = "Согласование бюджета"
+LEGAL = "Проверка договора"
+EXECUTE = "Исполнение заявки"
+AUDIT = "Внеплановая проверка"
+REWORK = "Доработка заявки"
 ROLES = {
-    "Проверка заявки": "specialist",
-    "Согласование руководителем": "manager",
-    "Проверка бюджета": "finance",
-    "Юридическая проверка": "legal",
-    "Исполнение заявки": "procurement",
-    "Доработка заявки": "requester",
-}
-HOURS = {
-    "Проверка заявки": (0.5, 48),
-    "Согласование руководителем": (0.5, 72),
-    "Проверка бюджета": (0.5, 48),
-    "Юридическая проверка": (1, 72),
-    "Исполнение заявки": (1, 168),
-    "Доработка заявки": (0.5, 120),
+    CHECK: "specialist", MANAGER: "manager", BUDGET: "finance",
+    LEGAL: "legal", EXECUTE: "procurement", AUDIT: "auditor", REWORK: "requester",
 }
 
 
-def find_anomalies(events):
-    activities = [event["ActivityName"] for event in events]
-    event_types = [event["EventType"] for event in events]
-    tasks = [event for event in events if event["EventType"] == "task_completed"]
-    first = events[0]
-    final = next((event for event in events if event["EventType"] == "process_completed"), None)
+def work_minutes(start, end):
+    # Из каждого буднего дня берём только время с 9 до 18.
+    day = start.replace(hour=0, minute=0, second=0, microsecond=0)
+    seconds = 0
+    while day <= end:
+        if day.weekday() < 5:
+            left = max(start, day + timedelta(hours=9))
+            right = min(end, day + timedelta(hours=18))
+            seconds += max(0, (right - left).total_seconds())
+        day += timedelta(days=1)
+    return seconds / 60
 
-    # Проверяем начало, роли и обязательные этапы.
-    if event_types[0] != "process_started":
-        yield "Неверное начало", "Процесс не начинается с process_started"
-    if len(events) > 1 and "automatic_completed" not in event_types:
-        yield "Отсутствует регистрация", "Нет automatic_completed после старта"
 
-    for task in tasks:
-        activity, role = task["ActivityName"], task["Role"]
-        if activity in ROLES and role != ROLES[activity]:
-            yield "Неверная роль", f'Этап "{activity}" выполнен ролью {role}, ожидалась {ROLES[activity]}'
-    auditor = next((task for task in tasks if task["Role"] == "auditor"), None)
-    if auditor:
-        yield "Внеплановая проверка", f'Участие auditor на этапе "{auditor["ActivityName"]}"'
+def load_cases():
+    cases = defaultdict(list)
+    ids = set()
+    with (FOLDER / "students.csv").open(encoding="utf-8-sig", newline="") as source:
+        for row in csv.DictReader(source):
+            assert row["EventId"] and row["EventId"] not in ids
+            ids.add(row["EventId"])
+            row["EventIndex"] = int(row["EventIndex"])
+            row["time"] = datetime.fromisoformat(row["Timestamp"]).astimezone(CUTOFF.tzinfo)
+            cases[row["ProcessInstanceId"]].append(row)
 
-    if final and final["Result"] == "fulfilled":
-        required = ["Проверка заявки", "Согласование руководителем", "Проверка бюджета"]
-        if first["RequestType"] == "contract":
-            required.append("Юридическая проверка")
-        required.append("Исполнение заявки")
-        for activity in required:
-            if activity not in activities:
-                yield "Пропущен обязательный этап", f'Успешная заявка без этапа "{activity}"'
+    for events in cases.values():
+        events.sort(key=lambda x: x["EventIndex"])
+        assert [x["EventIndex"] for x in events] == list(range(1, len(events) + 1))
+        assert all(a["time"] <= b["time"] for a, b in zip(events, events[1:]))
+        assert events[0]["EventType"] == "process_started"
+        assert events[1]["EventType"] == "automatic_completed"
+        for field in ("RequestType", "Amount", "TemplateVersion"):
+            assert len({x[field] for x in events}) == 1
+    return cases
 
-    # Измеряем время между созданием и завершением одной задачи.
-    task_events = defaultdict(dict)
-    for event in events:
-        if event["TaskId"]:
-            task_events[event["TaskId"]].setdefault(event["EventType"], event)
-    for pair in task_events.values():
-        if "task_created" not in pair or "task_completed" not in pair:
+
+def pair_tasks(cases):
+    opened = {}
+    seen = set()
+    groups = defaultdict(list)
+    for events in cases.values():
+        for row in events:
+            key = row["TaskId"]
+            if row["EventType"] == "task_created":
+                assert key and key not in seen
+                seen.add(key)
+                opened[key] = row
+            elif row["EventType"] == "task_completed":
+                start = opened.pop(key)
+                for field in ("ProcessInstanceId", "ActivityId", "ActivityName"):
+                    assert start[field] == row[field]
+                row["minutes"] = work_minutes(start["time"], row["time"])
+                row["seconds"] = (row["time"] - start["time"]).total_seconds()
+                groups[row["RequestType"], row["ActivityName"]].append(row)
+    return groups, opened.values()
+
+
+def outcome(events):
+    if events[-1]["EventType"] == "process_completed":
+        return events[-1]["Result"]
+    return "open"
+
+
+def required_steps(kind):
+    steps = [CHECK, MANAGER, BUDGET]
+    if kind == "contract":
+        steps.append(LEGAL)
+    return steps + [EXECUTE]
+
+
+def check_case(events, typical, return_counts):
+    kind = events[0]["RequestType"]
+    tasks = [x for x in events if x["EventType"] == "task_completed"]
+    route = [x["ActivityName"] for x in tasks]
+    if outcome(events) == "fulfilled":
+        required = required_steps(kind)
+        for name in required:
+            if name not in route:
+                yield "Пропуск обязательного этапа", (
+                    f"Заявка {kind} завершена с fulfilled без этапа «{name}». "
+                    "Закрытые задания по порядку: " + " → ".join(route))
+
+        # После доработки проверка и решение руководителя могут повторяться.
+        present = [name for name in required if name in route]
+        if sorted(present, key=route.index) != present:
+            order = ", ".join(f"{x['EventIndex']} — {x['ActivityName']}" for x in tasks)
+            yield "Нарушение порядка этапов", (
+                f"Заявка {kind}. Фактический порядок закрытия: {order}. "
+                "Обязательный порядок: " + " → ".join(required) + ".")
+
+    for row in tasks:
+        name = row["ActivityName"]
+        if row["Role"] != ROLES[name]:
+            same = " UserId совпадает с инициатором." if row["UserId"] == events[0]["UserId"] else ""
+            yield "Неверная роль", (
+                f"Событие {row['EventIndex']}, «{name}». Решение {row['Result']} принял "
+                f"{row['Role']}, по условию нужен {ROLES[name]}.{same}")
+
+    for left, right in zip(tasks, tasks[1:]):
+        if left["ActivityName"] == right["ActivityName"] == CHECK:
+            yield "Повторная проверка без возврата", (
+                f"Проверки закрыты подряд в событиях {left['EventIndex']} и {right['EventIndex']}. "
+                f"TaskId начинаются с {left['TaskId'][:8]} и {right['TaskId'][:8]}. "
+                "Между проверками нет возврата. Уточнить основание второй проверки.")
+
+    returns = sum(x["Result"] == "return" for x in tasks)
+    if returns >= 3:
+        yield "Многократные возвраты", (
+            f"Возвратов руководителем — {returns}, доработок — {route.count(REWORK)}. "
+            f"В {return_counts[1]} из {sum(return_counts.values()) - return_counts[0]} заявок "
+            "с возвратами был один цикл. Проверить причины исправлений.")
+    if AUDIT in route:
+        indices = [str(x["EventIndex"]) for x in tasks if x["ActivityName"] == AUDIT]
+        yield "Внеплановые проверки", (
+            f"Дополнительный контроль auditor, события {', '.join(indices)}. "
+            "Уточнить основание. Порядок: " + " → ".join(route))
+
+    if len(tasks) >= 2 and max(x["seconds"] for x in tasks) < 60:
+        times = ", ".join(f"{x['ActivityName']} — {x['seconds']:.0f} с" for x in tasks)
+        yield "Слишком быстрое выполнение", (
+            f"Каждое задание закрыто быстрее минуты. {times}. "
+            f"Медиана этапа «Проверка заявки» для {kind} — {typical[kind, CHECK]:.1f} "
+            "рабочих мин. Проверить автоматизацию.")
+
+    for row in tasks:
+        name = row["ActivityName"]
+        base = typical[kind, name]
+        if row["minutes"] > 10 * base:
+            category = "Длительная проверка заявки" if name == CHECK else "Длительное задание"
+            yield category, (
+                f"«{name}», событие {row['EventIndex']}. Длительность {row['minutes']:.0f} рабочих мин "
+                f"({row['seconds'] / 3600:.1f} календарных ч). Медиана для {kind} "
+                f"{base:.1f} мин, превышение в {row['minutes'] / base:.1f} раза.")
+
+
+def analyze(cases, cutoff):
+    groups, opened = pair_tasks(cases)
+    typical = {key: median(x["minutes"] for x in rows) for key, rows in groups.items()}
+    returns = Counter(sum(x["Result"] == "return" for x in e) for e in cases.values())
+    findings = []
+    for pid, events in cases.items():
+        for category, explanation in check_case(events, typical, returns):
+            findings.append((pid, category, explanation))
+
+    for row in opened:
+        kind, name = row["RequestType"], row["ActivityName"]
+        elapsed = work_minutes(row["time"], cutoff)
+        base = typical[kind, name]
+        if elapsed > 10 * base:
+            findings.append((row["ProcessInstanceId"], "Зависшее задание",
+                f"«{name}» открыто с {row['Timestamp']}. К {cutoff:%d.%m.%Y} прошло не менее "
+                f"{int(elapsed)} полных рабочих мин. Медиана закрытых заданий этого этапа "
+                f"для {kind} — {base:.1f} мин. Проверить статус и наличие записи о закрытии."))
+    return findings, groups, opened, returns
+
+
+def check_times(groups):
+    # Второй способ проверки времени. Сравниваем логарифмы рабочих минут.
+    unusual = set()
+    by_limits = set()
+    ratios = []
+    seconds = []
+    for rows in groups.values():
+        base = median(x["minutes"] for x in rows)
+        ratios.extend(x["minutes"] / base for x in rows)
+        seconds.extend(x["seconds"] for x in rows)
+        if len(rows) < 20:
             continue
-        created, completed = pair["task_created"], pair["task_completed"]
-        start = datetime.fromisoformat(created["Timestamp"])
-        end = datetime.fromisoformat(completed["Timestamp"])
-        hours = (end - start).total_seconds() / 3600
-        activity = created["ActivityName"]
-        if hours < 0.0167:
-            yield "Слишком быстро", f'Задача "{activity}" выполнена за {hours * 60:.1f} минут (< 1 мин)'
-        if hours > 720:
-            yield "Чрезмерная длительность", f'Задача "{activity}" выполнялась {hours / 24:.1f} дней (> 30 дней)'
-        if activity in HOURS:
-            minimum, maximum = HOURS[activity]
-            if hours < minimum:
-                yield "Подозрительно быстро", f'Задача "{activity}" за {hours:.1f}ч (обычно > {minimum}ч)'
-            elif hours > maximum:
-                yield "Подозрительно долго", f'Задача "{activity}" за {hours / 24:.1f} дней (обычно < {maximum / 24:g} дней)'
-
-    for i, event in enumerate(events[:-1]):
-        if event["Result"] == "return" and "Доработка заявки" not in activities[i + 1:]:
-            yield "Возврат без доработки", f'После возврата на "{event["ActivityName"]}" нет доработки'
-
-    for current, following in zip(activities, activities[1:]):
-        if current == following and current not in ("Проверка заявки", ""):
-            yield "Дубликат этапа", f'Этап "{current}" повторяется дважды подряд'
-            break
-
-    amount = float(first["Amount"]) if first["Amount"] else float("nan")
-    if amount > 1_000_000:
-        yield "Аномально большая сумма", f"Сумма {amount:.2f} руб превышает 1 млн"
-    if amount <= 0:
-        yield "Некорректная сумма", f"Сумма {amount:g} <= 0"
-
-    if not final:
-        start = datetime.fromisoformat(first["Timestamp"])
-        days = (CUTOFF - start).total_seconds() / 86400
-        if days > 150:
-            yield "Зависший процесс", f"Процесс открыт {days:.0f} дней без завершения (> 150 дней)"
-
-    approvals = [
-        i for i, event in enumerate(events)
-        if event["ActivityName"] == "Согласование руководителем"
-        and event["EventType"] == "task_completed"
-    ]
-    for left, right in zip(approvals, approvals[1:]):
-        if not any(event["Result"] == "return" for event in events[left + 1:right]):
-            yield "Повторное согласование", "Несколько согласований без промежуточного возврата"
-            break
+        values = [log(x["minutes"]) for x in rows]
+        center = median(values)
+        mad = median(abs(v - center) for v in values)
+        if not mad:
+            continue
+        for row, value in zip(rows, values):
+            if 0.67449 * abs(value - center) / mad > 4:
+                unusual.add(row["TaskId"])
+            if row["seconds"] < 60 or row["minutes"] > 10 * base:
+                by_limits.add(row["TaskId"])
+    print("Быстрее минуты:", sum(t < 60 for t in seconds))
+    print("Границы разрыва в секундах:", max((t for t in seconds if t < 60), default=None),
+          min((t for t in seconds if t >= 60), default=None))
+    print("Порог в медианах и число долгих заданий:",
+          {limit: sum(r > limit for r in ratios) for limit in (5, 10, 15)})
+    print("Задания по второму методу и число расхождений:", len(unusual), len(unusual ^ by_limits))
 
 
 def main():
-    processes = defaultdict(list)
-    with (FOLDER / "students.csv").open(encoding="utf-8-sig", newline="") as source:
-        for event in csv.DictReader(source):
-            event["EventIndex"] = int(event["EventIndex"])
-            processes[event["ProcessInstanceId"]].append(event)
+    all_cases = load_cases()
+    cases = {pid: [x for x in e if x["time"] <= CUTOFF]
+             for pid, e in all_cases.items() if e[0]["time"] <= CUTOFF}
+    findings, groups, opened, returns = analyze(cases, CUTOFF)
+    print("События в файле и на срезе:", sum(map(len, all_cases.values())), sum(map(len, cases.values())))
+    print("Заявки с поздними событиями:", sum(e[-1]["time"] > CUTOFF for e in all_cases.values()))
+    print("Задания, закрытые и открытые:", sum(map(len, groups.values())), len(opened))
+    print("Возвраты на заявку:", returns)
+    marked = {r[0] for r in findings}
+    print("Строки и заявки с отклонениями:", len(findings), len(marked))
+    print("Исходы отмеченных заявок:", Counter(outcome(cases[pid]) for pid in marked))
+    for category, count in Counter(r[1] for r in findings).most_common():
+        print(category, count)
+    for kind in ("standard", "urgent", "contract"):
+        subset = [e for e in cases.values() if e[0]["RequestType"] == kind]
+        direct = sum(outcome(e) == "fulfilled" and
+                     [x["ActivityName"] for x in e if x["EventType"] == "task_completed"] == required_steps(kind)
+                     for e in subset)
+        print(kind, len(subset), Counter(map(outcome, subset)), "прямой маршрут", direct)
+        for (request, name), rows in groups.items():
+            if request == kind:
+                work = median(x["minutes"] for x in rows)
+                calendar = median(x["seconds"] for x in rows) / 60
+                print(f"{name}: {len(rows)}, рабочие мин {work:.1f}, календарные мин {calendar:.1f}")
+    check_times(groups)
 
-    anomalies = []
-    for process_id, events in processes.items():
-        events.sort(key=lambda event: event["EventIndex"])
-        for category, explanation in find_anomalies(events):
-            anomalies.append((process_id, category, explanation))
-
+    # Сравниваем основной срез с полной выгрузкой, в CSV идёт только основной.
+    end = max(CUTOFF, max(e[-1]["time"] for e in all_cases.values()))
+    full = analyze(all_cases, end)[0]
+    same = Counter(x[:2] for x in findings) == Counter(x[:2] for x in full)
+    print("Заявки и типы отклонений совпали на двух срезах:", same)
+    assert len(set(findings)) == len(findings)
     with (FOLDER / "anomalies.csv").open("w", encoding="utf-8-sig", newline="") as target:
         writer = csv.writer(target)
         writer.writerow(("ProcessInstanceId", "AnomalyType", "Explanation"))
-        writer.writerows(anomalies)
-
-    print(f"Заявок: {len(processes)}. Найдено аномалий: {len(anomalies)}.")
-    for category, count in Counter(row[1] for row in anomalies).most_common():
-        print(f"{category}: {count}")
+        writer.writerows(findings)
 
 
 if __name__ == "__main__":
